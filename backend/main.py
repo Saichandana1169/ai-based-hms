@@ -1,11 +1,14 @@
 import math, os, secrets, hashlib, uuid, string, re
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from bson import ObjectId
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from pydantic import BaseModel
 from typing import Optional
 import jwt, httpx, logging
@@ -25,12 +28,38 @@ UP = os.path.join(os.path.dirname(__file__), "uploads"); os.makedirs(UP, exist_o
 app = FastAPI(title="Hospital AI")
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS", "http://localhost:3000").split(","), allow_methods=["*"], allow_headers=["*"])
 bearer = HTTPBearer()
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+@app.exception_handler(RequestValidationError)
+async def _bad_input(request, exc):  # the UI shows `detail` as text, so turn pydantic's list into one readable message
+    e = exc.errors()[0] if exc.errors() else {}; f = ".".join(str(x) for x in e.get("loc", ())[1:]) or "input"
+    return JSONResponse(status_code=422, content={"detail": f"Invalid {f}: {e.get('msg', 'please check the value')}"})
 
 DEPTS = ["General Medicine", "Cardiology", "Neurology", "Orthopedics", "Pediatrics", "Dermatology", "Gynecology", "ENT", "Ophthalmology", "Psychiatry"]
-KW = {"Cardiology": "chest heart palpitation blood pressure breathless", "Neurology": "headache migraine seizure numb dizzy stroke memory",
-      "Orthopedics": "bone joint fracture knee back pain shoulder sprain", "Pediatrics": "child baby infant toddler vaccination",
-      "Dermatology": "skin rash itch acne eczema hair allergy", "Gynecology": "pregnan period menstrual pcos uterus",
-      "ENT": "ear throat nose sinus tonsil hearing", "Ophthalmology": "eye vision blurry sight", "Psychiatry": "anxiety depress stress sleep panic mood"}
+# Keyword fallback for triage. Each department has weighted regex patterns (word-boundary aware, so "ear" never matches "heart").
+# A bare word like "pain" is deliberately NOT a keyword: pain is classified by WHERE it is (stomach, chest, knee, ear ...).
+# There is no gastroenterology department, so digestive problems map to General Medicine.
+KW = {
+    "Cardiology": [(r"\bchest (pain|tight|discomfort|pressure)", 4), (r"\bchest\b", 2), (r"\bheart\b", 3), (r"palpitation", 3), (r"\bblood pressure\b|\bhypertension\b|\bbp\b", 3), (r"breathless|short(ness)? of breath|difficulty breathing", 3)],
+    "Neurology": [(r"headache|head ache|migraine", 3), (r"seizure|fits\b|epilep", 4), (r"numb|tingling", 2), (r"dizz|vertigo", 2), (r"stroke|paralys|slurred", 4), (r"memory loss|forget", 2), (r"tremor", 2)],
+    "Orthopedics": [(r"\bbones?\b", 3), (r"\bjoints?\b", 3), (r"fracture|broken (arm|leg|bone|wrist|ankle|finger)", 4), (r"\bknees?\b", 3), (r"back ?(pain|ache)|\b(lower|upper) back\b|\bspine\b|spinal|slipped? disc", 4), (r"\bshoulders?\b", 3),
+                    (r"sprain|dislocat|ligament|tendon", 3), (r"\bneck (pain|stiff)", 3), (r"\b(hip|ankle|wrist|elbow|heel)\b", 3), (r"\b(leg|arm|hand|foot|muscle)s? (pain|ache|cramp|injury)", 3), (r"muscle|arthritis|osteo", 3)],
+    "Pediatrics": [(r"\b(child|children|kid|baby|infant|toddler|newborn)\b", 5), (r"vaccin|immuni[sz]ation", 3)],
+    "Dermatology": [(r"\bskin\b", 3), (r"\brash", 3), (r"\bitch", 3), (r"\bacne|pimple", 3), (r"eczema|psoriasis|hives|\bhair (fall|loss)|\bhair\b|dandruff", 3), (r"allerg", 2)],
+    "Gynecology": [(r"pregnan", 4), (r"\bperiods?\b|menstrua|menopause", 3), (r"\bpcos\b|\bpcod\b|uterus|ovar|vagin", 4), (r"white discharge|breast lump", 3)],
+    "ENT": [(r"\bears?\b|earache|hearing", 3), (r"\bthroat\b|tonsil", 3), (r"\bnose\b|nasal|sinus|nosebleed", 3), (r"\bvoice\b|hoarse", 2)],
+    "Ophthalmology": [(r"\beyes?\b", 3), (r"vision|blurry|blurred|eyesight", 3), (r"\bsight\b", 2)],
+    "Psychiatry": [(r"anxiety|anxious|depress", 3), (r"\bstress", 2), (r"insomnia|cannot sleep|can't sleep|sleep (problem|issue)", 3), (r"panic", 3), (r"\bmood\b|hallucinat", 2)],
+    # Digestive / general complaints -> General Medicine (no GI specialty in DEPTS)
+    "General Medicine": [(r"stomach|abdom|\bbelly\b|tummy|\bgut\b", 4), (r"vomit|nausea|nauseous", 3), (r"acidity|\bacid reflux|gastr|indigestion|heartburn|bloating|\bgas\b|ulcer|digest", 3),
+                         (r"diarrh|loose motion|constipat|stool", 3), (r"fever|cough|\bcold\b|body ache|weakness|fatigue|tired", 2)],
+}
+def keyword_triage(symptoms):
+    s = " " + re.sub(r"\s+", " ", symptoms.lower()) + " "
+    scores = {d: sum(w for p, w in pats if re.search(p, s)) for d, pats in KW.items()}
+    best = max(scores.values())
+    if best <= 0: return "General Medicine"
+    return next(d for d in KW if scores[d] == best)  # ties -> first in KW order (specialists before General Medicine)
 RATES = {"General": 1500, "Private": 4000, "ICU": 8000}  # default per-day bed charge by ward
 rate_of = lambda b: b.get("rate") or RATES.get(b.get("ward"), 2000)
 STAFF_ROLES = ["receptionist", "accountant", "pharmacist"]
@@ -51,6 +80,16 @@ def vp(p, h): return secrets.compare_digest(hp(p, h.split("$")[0]), h)
 def tmp(): return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
 now = lambda: datetime.now(timezone.utc).isoformat()
 
+# Appointment dates/times are wall-clock values in the hospital's local timezone (HOSPITAL_TZ, default Asia/Kolkata).
+def _hospital_tz():
+    name = os.getenv("HOSPITAL_TZ", "Asia/Kolkata").strip() or "Asia/Kolkata"
+    try: return ZoneInfo(name)
+    except Exception:
+        log.warning("HOSPITAL_TZ '%s' not found (pip install tzdata) - using a fixed offset", name)
+        return timezone(timedelta(hours=5, minutes=30)) if name == "Asia/Kolkata" else timezone.utc
+HTZ = _hospital_tz()
+def hospital_now(): return datetime.now(HTZ).replace(second=0, microsecond=0)  # minute precision: the current minute still counts as "now"
+
 async def user(c=Depends(bearer)):
     try: return jwt.decode(c.credentials, SECRET, algorithms=["HS256"])
     except Exception: raise HTTPException(401, "Invalid or expired token")
@@ -68,30 +107,83 @@ async def can_read(u, pid):
     return u["role"] == "admin"
 
 async def llm(system, prompt):
-    key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+
     if not key:
-        log.warning("AI: ANTHROPIC_API_KEY is not set - using built-in offline answers"); return None
-    model = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5")
+        log.warning("AI: GEMINI_API_KEY is not set - using built-in offline answers")
+        return None
+
+    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": system}]
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": prompt}]
+            }
+        ],
+        "generationConfig": {
+            "maxOutputTokens": 600
+        }
+    }
+
     try:
-        async with httpx.AsyncClient(timeout=40) as c:
-            r = await c.post("https://api.anthropic.com/v1/messages", headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
-                json={"model": model, "max_tokens": 600, "system": system, "messages": [{"role": "user", "content": prompt}]})
-        d = r.json()
-        if r.status_code != 200:
-            log.error("AI: Anthropic API returned %s (model=%s): %s", r.status_code, model, (d.get("error") or {}).get("message", d)); return None
-        return d["content"][0]["text"]
+        async with httpx.AsyncClient(timeout=40) as client:
+            response = await client.post(
+                url,
+                headers={
+                    "x-goog-api-key": key,
+                    "Content-Type": "application/json"
+                },
+                json=payload
+            )
+
+        data = response.json()
+
+        if response.status_code != 200:
+            error = data.get("error", {}).get("message", data)
+            log.error(
+                "AI: Gemini API returned %s (model=%s): %s",
+                response.status_code, model, error
+            )
+            return None
+
+        candidates = data.get("candidates", [])
+        if not candidates:
+            log.error("AI: Gemini returned no candidates: %s", data)
+            return None
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+        answer = "".join(part.get("text", "") for part in parts)
+
+        return answer.strip() or None
+
     except Exception as e:
-        log.error("AI: could not reach Anthropic API: %s: %s", type(e).__name__, e); return None
+        log.error(
+            "AI: could not reach Gemini API: %s: %s",
+            type(e).__name__, e
+        )
+        return None
 
 async def triage(symptoms):
-    t = await llm("You are a hospital triage assistant. Reply with ONLY one department name from: " + ", ".join(DEPTS), symptoms)
+    t = await llm("You are a hospital triage assistant. Reply with ONLY one department name from: " + ", ".join(DEPTS) + ". Choose by the body system involved, not by the word 'pain' alone: "
+                  "stomach/abdominal pain, vomiting, acidity and digestive problems -> General Medicine; Orthopedics only for bone, joint, muscle, back, knee, shoulder or fracture problems; chest pain -> Cardiology. "
+                  "This is only a department suggestion, not a diagnosis.", symptoms)
     if t:
-        for d in DEPTS:
-            if d.lower() in t.lower(): return d
-    s = symptoms.lower(); best = max(KW, key=lambda d: sum(w in s for w in KW[d].split()))
-    return best if any(w in s for w in KW[best].split()) else "General Medicine"
+        low = t.lower(); hits = [(low.index(d.lower()), d) for d in DEPTS if d.lower() in low]
+        if hits: return min(hits)[1]  # the department named first in the reply
+    return keyword_triage(symptoms)
 
 # ---------- seed ----------
+@app.on_event("startup")
+async def indexes():
+    # one ACTIVE admission per patient, enforced by MongoDB itself (partial unique index; discharged records are not affected)
+    try: await db.admissions.create_index("patient_id", unique=True, partialFilterExpression={"status": "admitted"}, name="one_active_admission_per_patient")
+    except Exception as e: log.error("Could not create unique active-admission index (existing duplicate 'admitted' records? discharge them and restart): %s", e)
 @app.on_event("startup")
 async def seed():
     if await db.users.find_one({"role": "admin"}): return
@@ -101,7 +193,7 @@ async def seed():
     for i, n in enumerate(names):
         pw = tmp()
         await db.users.insert_one({"login_id": f"DOC{i+1:03d}", "name": "Dr. " + n, "role": "doctor", "department": DEPTS[i % 10], "designation": "Senior Doctor" if i < 10 else "Junior Doctor",
-            "days": [0, 1, 2, 3, 4, 5], "start": 9, "end": 17, "password_hash": hp(pw), "temp_password": pw})
+            "days": [0, 1, 2, 3, 4, 5], "start": 9, "end": 22, "password_hash": hp(pw), "temp_password": pw})
     for r in STAFF_ROLES:
         await db.users.insert_one({"login_id": r, "name": r.title(), "role": r, "password_hash": hp(r.title() + "@123")})
     await db.beds.insert_many([{"number": f"{w}-{n}", "ward": w, "rate": RATES[w], "occupied": False} for w in ["General", "ICU", "Private"] for n in range(1, 8)])
@@ -315,7 +407,7 @@ async def add_doc(b: NewDoc, u=Depends(need("admin"))):
     if b.department not in DEPTS or not b.name.strip(): raise HTTPException(400, "Doctor name and department are required")
     n = await db.users.count_documents({"role": "doctor"}); pw = tmp()
     while await db.users.find_one({"login_id": f"DOC{n+1:03d}"}): n += 1
-    d = {"login_id": f"DOC{n+1:03d}", "name": b.name, "role": "doctor", "department": b.department, "designation": b.designation, "days": [0, 1, 2, 3, 4, 5], "start": 9, "end": 17, "password_hash": hp(pw), "temp_password": pw}
+    d = {"login_id": f"DOC{n+1:03d}", "name": b.name, "role": "doctor", "department": b.department, "designation": b.designation, "days": [0, 1, 2, 3, 4, 5], "start": 9, "end": 22, "password_hash": hp(pw), "temp_password": pw}
     d["_id"] = (await db.users.insert_one(d)).inserted_id; return cred(d)
 class DocEdit(BaseModel): department: Optional[str] = None; designation: Optional[str] = None; name: Optional[str] = None
 @app.put("/doctors/{id}")
@@ -329,15 +421,25 @@ async def reset(id: str, u=Depends(need("admin"))):
     if not r.matched_count: raise HTTPException(404, "User not found")
     return {"temp_password": pw}
 
-async def free(d, date):
+PAST_MSG = "Cannot schedule an appointment in the past. Please choose the current time or a future date and time."
+def is_past(date, time):
+    """True if the hospital-local date+time is earlier than the current (hospital-local) minute."""
+    try: slot = datetime.strptime(f"{date} {time}", "%Y-%m-%d %H:%M").replace(tzinfo=HTZ)
+    except ValueError: raise HTTPException(400, "Date must be YYYY-MM-DD and time HH:MM")
+    return slot < hospital_now()
+async def free(d, date, upcoming_only=False):
     try: wd = datetime.strptime(date, "%Y-%m-%d").weekday()
     except ValueError: raise HTTPException(400, "Date must be YYYY-MM-DD")
     if wd not in d.get("days", []): return []
     taken = {a["time"] async for a in db.appointments.find({"doctor_id": str(d["_id"]), "date": date, "status": "scheduled"})}
-    return [f"{h:02d}:{m}" for h in range(d.get("start", 9), d.get("end", 17)) for m in ("00", "30") if f"{h:02d}:{m}" not in taken]
+    slots = [f"{h:02d}:{m}" for h in range(d.get("start", 9), d.get("end", 22)) for m in ("00", "30") if f"{h:02d}:{m}" not in taken]
+    return [t for t in slots if not is_past(date, t)] if upcoming_only else slots
+@app.get("/hospital-time")
+async def hospital_time(u=Depends(user)):
+    n = hospital_now(); return {"date": n.strftime("%Y-%m-%d"), "time": n.strftime("%H:%M"), "tz": str(getattr(HTZ, "key", HTZ))}
 @app.get("/availability")
 async def avail(department: str, date: str, u=Depends(need("admin"))):
-    return [{"id": str(d["_id"]), "name": d["name"], "designation": d["designation"], "free": await free(d, date)} async for d in db.users.find({"role": "doctor", "department": department})]
+    return [{"id": str(d["_id"]), "name": d["name"], "designation": d["designation"], "free": await free(d, date, upcoming_only=True)} async for d in db.users.find({"role": "doctor", "department": department})]
 
 # ---------- appointments ----------
 class Req(BaseModel): symptoms: str; department: Optional[str] = None
@@ -356,10 +458,15 @@ class Sched(BaseModel): doctor_id: str; date: str; time: str; department: Option
 async def schedule(id: str, b: Sched, u=Depends(need("admin"))):
     a = await db.appointments.find_one({"_id": oid(id)}); d = await db.users.find_one({"_id": oid(b.doctor_id), "role": "doctor"})
     if not a or not d: raise HTTPException(404, "Not found")
+    if a.get("status") != "requested": raise HTTPException(409, f"Only appointments with status 'requested' can be scheduled. This appointment is '{a.get('status')}'.")
     dep = b.department or a["department"]
     if d["department"] != dep: raise HTTPException(400, "Doctor is not in this department")
+    if is_past(b.date, b.time): raise HTTPException(400, PAST_MSG)
     if b.time not in await free(d, b.date): raise HTTPException(409, "Doctor not available at that date/time")
-    await db.appointments.update_one({"_id": a["_id"]}, {"$set": {"department": dep, "doctor_id": b.doctor_id, "doctor_name": d["name"], "date": b.date, "time": b.time, "status": "scheduled"}}); return {"ok": True}
+    # atomic: only flips the document if it is STILL 'requested' (guards against two admins scheduling/cancelling at the same moment)
+    r = await db.appointments.update_one({"_id": a["_id"], "status": "requested"}, {"$set": {"department": dep, "doctor_id": b.doctor_id, "doctor_name": d["name"], "date": b.date, "time": b.time, "status": "scheduled"}})
+    if not r.matched_count: raise HTTPException(409, "This appointment is no longer in 'requested' status and cannot be scheduled.")
+    return {"ok": True}
 class St(BaseModel): status: str
 @app.put("/appointments/{id}/status")
 async def set_status(id: str, b: St, u=Depends(need("doctor", "admin"))):
@@ -391,10 +498,30 @@ async def add_clin(pid: str, b: Entry, u=Depends(need("doctor"))):
     if b.kind not in ("history", "diagnoses", "prescriptions", "labs"): raise HTTPException(400, "Bad kind")
     await db.clinical.update_one({"patient_id": pid}, {"$push": {b.kind: {"text": b.text, "by": u["name"], "at": now()}}}, upsert=True); return {"ok": True}
 class Note(BaseModel): medicines: str = ""; improvement: str = ""; treatment: str = ""; next_appointment: str = ""
+def check_next_date(date):
+    """next_appointment must be empty or a real YYYY-MM-DD that is not before today (hospital time)."""
+    date = (date or "").strip()
+    if not date: return ""
+    try: datetime.strptime(date, "%Y-%m-%d")
+    except ValueError: raise HTTPException(400, "Next appointment date must be YYYY-MM-DD")
+    if date < hospital_now().strftime("%Y-%m-%d"): raise HTTPException(400, "Next appointment date cannot be in the past")
+    return date
+async def request_followup(pid, doc_id, doc_name, date, note_id):
+    """Creates a normal 'requested' appointment so the admin can pick the time on the doctor's chosen date.
+    Returns False if an identical follow-up request/appointment already exists."""
+    doc = await db.users.find_one({"_id": oid(doc_id)}) or {}; pat = await db.users.find_one({"_id": oid(pid)}) or {}
+    dup = await db.appointments.find_one({"patient_id": pid, "$or": [{"status": "requested", "preferred_doctor_id": doc_id, "preferred_date": date}, {"status": "scheduled", "doctor_id": doc_id, "date": date}]})
+    if dup: return False
+    dep = doc.get("department") or "General Medicine"
+    await db.appointments.insert_one({"patient_id": pid, "patient_name": pat.get("name", ""), "symptoms": f"Follow-up visit requested by {doc_name} - preferred date {date}", "ai_department": dep, "department": dep,
+        "status": "requested", "created": now(), "followup": True, "preferred_date": date, "preferred_doctor_id": doc_id, "preferred_doctor_name": doc_name, "note_id": str(note_id)})
+    return True
 @app.post("/patients/{pid}/notes")
 async def add_note(pid: str, b: Note, u=Depends(need("doctor"))):
     if not await assigned(u["sub"], pid): raise HTTPException(403, "Not your patient")
-    await db.notes.insert_one({**b.dict(), "patient_id": pid, "by": u["name"], "at": now()}); return {"ok": True}
+    date = check_next_date(b.next_appointment); data = {**b.dict(), "next_appointment": date}
+    nid = (await db.notes.insert_one({**data, "patient_id": pid, "by": u["name"], "at": now()})).inserted_id
+    return {"ok": True, "followup_requested": await request_followup(pid, u["sub"], u["name"], date, nid) if date else False}
 @app.post("/patients/{pid}/reports")
 async def upload(pid: str, title: str = Form(...), file: UploadFile = File(...), u=Depends(need("doctor", "patient", "admin"))):
     if not await can_read(u, pid): raise HTTPException(403, "Access denied")
@@ -423,11 +550,21 @@ class Adm(BaseModel): patient_id: str; bed_id: str; reason: str
 async def adms(u=Depends(need("admin", "receptionist"))): return ser([a async for a in db.admissions.find({}, {"discharge_summary": 0, "amount": 0}).sort("at", -1)])
 @app.post("/admissions")
 async def admit(b: Adm, u=Depends(need("admin", "receptionist"))):
-    p = await db.users.find_one({"_id": oid(b.patient_id), "role": "patient"}); bed = await db.beds.find_one({"_id": oid(b.bed_id), "occupied": False})
+    ACTIVE_MSG = "This patient is already admitted. Please discharge the existing admission before creating a new one."
+    p = await db.users.find_one({"_id": oid(b.patient_id), "role": "patient"})
     if not b.reason.strip(): raise HTTPException(400, "Reason for admission is required")
-    if not p or not bed: raise HTTPException(400, "Invalid patient or bed not free")
-    await db.beds.update_one({"_id": bed["_id"]}, {"$set": {"occupied": True}})
-    await db.admissions.insert_one({"patient_id": b.patient_id, "patient_name": p["name"], "bed_id": b.bed_id, "bed": bed["number"], "rate": rate_of(bed), "reason": b.reason.strip(), "status": "admitted", "at": now()}); return {"ok": True}
+    if not p: raise HTTPException(400, "Invalid patient or bed not free")
+    if await db.admissions.find_one({"patient_id": b.patient_id, "status": "admitted"}): raise HTTPException(409, ACTIVE_MSG)
+    # atomically claim the bed (fails if someone else took it a moment ago)
+    bed = await db.beds.find_one_and_update({"_id": oid(b.bed_id), "occupied": False}, {"$set": {"occupied": True}}, return_document=ReturnDocument.BEFORE)
+    if not bed: raise HTTPException(400, "Invalid patient or bed not free")
+    try:
+        await db.admissions.insert_one({"patient_id": b.patient_id, "patient_name": p["name"], "bed_id": b.bed_id, "bed": bed["number"], "rate": rate_of(bed), "reason": b.reason.strip(), "status": "admitted", "at": now()})
+    except DuplicateKeyError:  # a simultaneous request won the race: the unique index rejected this one, so free the bed again
+        await db.beds.update_one({"_id": bed["_id"]}, {"$set": {"occupied": False}}); raise HTTPException(409, ACTIVE_MSG)
+    except Exception:
+        await db.beds.update_one({"_id": bed["_id"]}, {"$set": {"occupied": False}}); raise
+    return {"ok": True}
 async def discharge_summary(a, days):
     pid = a["patient_id"]; c = await db.clinical.find_one({"patient_id": pid}) or {}
     notes = [n async for n in db.notes.find({"patient_id": pid}).sort("at", -1).limit(3)]
@@ -469,11 +606,17 @@ class Item(BaseModel): name: str; qty: int; reorder: int = 20
 async def inv(u=Depends(need("admin", "pharmacist"))): return ser([i async for i in db.inventory.find()])
 @app.post("/inventory")
 async def add_item(b: Item, u=Depends(need("admin", "pharmacist"))):
-    if not b.name.strip() or b.qty < 0: raise HTTPException(400, "Item name and a valid quantity are required")
-    await db.inventory.insert_one({**b.dict(), "unit": "units"}); return {"ok": True}
+    if not b.name.strip(): raise HTTPException(400, "Item name is required")
+    if b.qty < 0: raise HTTPException(400, "Quantity cannot be negative. Enter 0 or a positive whole number.")
+    if b.reorder < 0: raise HTTPException(400, "Reorder level cannot be negative.")
+    await db.inventory.insert_one({**b.dict(), "name": b.name.strip(), "unit": "units"}); return {"ok": True}
 class Qty(BaseModel): qty: int
 @app.put("/inventory/{id}")
-async def set_qty(id: str, b: Qty, u=Depends(need("admin", "pharmacist"))): await db.inventory.update_one({"_id": oid(id)}, {"$set": {"qty": b.qty}}); return {"ok": True}
+async def set_qty(id: str, b: Qty, u=Depends(need("admin", "pharmacist"))):
+    if b.qty < 0: raise HTTPException(400, "Quantity cannot be negative. Enter 0 or a positive whole number.")
+    r = await db.inventory.update_one({"_id": oid(id)}, {"$set": {"qty": b.qty}})
+    if not r.matched_count: raise HTTPException(404, "Inventory item not found")
+    return {"ok": True}
 
 # ---------- staff / analytics ----------
 class NewStaff(BaseModel): name: str; role: str
@@ -538,9 +681,19 @@ async def del_clin(pid: str, kind: str, i: int, u=Depends(need("doctor"))):
 @app.put("/patients/{pid}/notes/{nid}")
 async def edit_note(pid: str, nid: str, b: Note, u=Depends(need("doctor"))):
     await _own(u, pid)
-    r = await db.notes.update_one({"_id": oid(nid), "patient_id": pid}, {"$set": {**b.dict(), "edited_by": u["name"], "edited_at": now()}})
-    if not r.matched_count: raise HTTPException(404, "Note not found")
-    return {"ok": True}
+    old = await db.notes.find_one({"_id": oid(nid), "patient_id": pid})
+    if not old: raise HTTPException(404, "Note not found")
+    date = (b.next_appointment or "").strip()
+    if date != (old.get("next_appointment") or ""): date = check_next_date(date)   # only validate when the date was actually changed
+    await db.notes.update_one({"_id": old["_id"]}, {"$set": {**b.dict(), "next_appointment": date, "edited_by": u["name"], "edited_at": now()}})
+    linked = await db.appointments.find_one({"note_id": nid, "followup": True}); requested = False
+    if linked:   # only a still-pending request is touched; scheduled/completed/cancelled ones are left alone
+        if linked.get("status") == "requested":
+            if date: await db.appointments.update_one({"_id": linked["_id"], "status": "requested"}, {"$set": {"preferred_date": date, "symptoms": f"Follow-up visit requested by {linked.get('preferred_doctor_name', u['name'])} - preferred date {date}"}}); requested = True
+            else: await db.appointments.delete_one({"_id": linked["_id"], "status": "requested"})
+    elif date and date != (old.get("next_appointment") or ""): requested = await request_followup(pid, u["sub"], u["name"], date, nid)   # unchanged legacy date: no new request
+    return {"ok": True, "followup_requested": requested}
 @app.delete("/patients/{pid}/notes/{nid}")
 async def del_note(pid: str, nid: str, u=Depends(need("doctor"))):
-    await _own(u, pid); await db.notes.delete_one({"_id": oid(nid), "patient_id": pid}); return {"ok": True}
+    await _own(u, pid); await db.notes.delete_one({"_id": oid(nid), "patient_id": pid})
+    await db.appointments.delete_one({"note_id": nid, "followup": True, "status": "requested"}); return {"ok": True}
